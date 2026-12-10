@@ -2,9 +2,11 @@
 using iTextSharp.text.pdf;
 using iTextSharp.text.pdf.security;
 using Newtonsoft.Json;
+using Org.BouncyCastle.Cms;
 using Org.BouncyCastle.Crypto;
 using Org.BouncyCastle.Pkcs;
-using Org.BouncyCastle.X509;
+using System.Drawing;
+using System.Security.Cryptography.X509Certificates;
 
 namespace EuroCertClient.Application.EuroCertSigner.Sign
 {
@@ -19,80 +21,135 @@ namespace EuroCertClient.Application.EuroCertSigner.Sign
 
     public Task<string> Handle(SignRequest request, ILogger _logger)
     {
+      _logger.LogInformation("SignRequestHandler");
       SignData? signData = JsonConvert.DeserializeObject<SignData>(request.SignData);
-      if (string.IsNullOrEmpty(ServiceApiKey)
-        || string.IsNullOrEmpty(signData?.ServiceApiKey)
-        || !signData.ServiceApiKey.Equals(ServiceApiKey))
-      {
+      if (string.IsNullOrEmpty(ServiceApiKey))
+        throw new ArgumentException("No ServiceApiKey in configuration.");
+      if (string.IsNullOrEmpty(signData?.ServiceApiKey))
+        throw new ArgumentException("ServiceApiKey is empty.");
+      if (!signData.ServiceApiKey.Equals(ServiceApiKey))
         throw new ArgumentException("ServiceApiKey invalid.");
-      }
+
       _logger.LogInformation("Request authorized.");
       _logger.LogInformation($"SignImage: {request.SignImage?.Name ?? "No image."}");
 
-      var temporaryFileName = Path.GetTempFileName();
-      using var destinationFileStream = new FileStream(temporaryFileName, FileMode.Create);
+      using var srcFileStream = request.SourceFile?.OpenReadStream();
+      using var destFileStream = new FileStream(Path.GetTempFileName(), FileMode.Create);
+      _logger.LogInformation($"Destination file created: {destFileStream.Name}");
 
+      var pdfReader = new PdfReader(srcFileStream);
       var stamper = PdfStamper.CreateSignature(
-        new PdfReader(request.SourceFile?.OpenReadStream()),
-        destinationFileStream,
-        '\0', null, true);
-      PrepareAppearance(stamper.SignatureAppearance, signData, request.SignImage);
+        pdfReader, destFileStream, '\0', null, true
+        );
+      _logger.LogInformation($"PdfSigner created. PDF Version {pdfReader.PdfVersion}");
+
+      PrepareAppearance(stamper.SignatureAppearance, signData, request.SignImage, pdfReader);
       _logger.LogInformation("Create signature stamper.");
 
       IExternalSignature externalSignature = GetExternalSignature(signData, _logger);
+      _logger.LogInformation($"CreateExternalSignature {externalSignature}");
 
-      if (DebugMode_PKSigner)
-      {
-        SignUsingPrivateKey(stamper.SignatureAppearance);
-      }
-      else
-      {
-        MakeSignature.SignDetached(
-          stamper.SignatureAppearance,
-          externalSignature,
-          Chain, null, null, null, 0, CryptoStandard.CADES);
-      }
+      var chain = GetChain();
+      _logger.LogInformation($"Certificate loaded {chain.First().SubjectDN}");
+
+      MakeSignature.SignDetached(
+        stamper.SignatureAppearance,
+        externalSignature,
+        chain, null, null, null, 0, CryptoStandard.CADES);
       _logger.LogInformation("MakeSignature.SignDetached");
-      
-      return Task.FromResult(temporaryFileName);
+
+      return Task.FromResult(destFileStream.Name);
     }
 
     private IExternalSignature GetExternalSignature(SignData signData, ILogger logger)
     {
+      if (DebugMode_PKSigner)
+      {
+        using var cert = new FileStream(DebugMode_PKPath, FileMode.Open, FileAccess.Read);
+        Pkcs12Store pfxKeyStore = new Pkcs12StoreBuilder().Build();
+        pfxKeyStore.Load(cert, DebugMode_PKPass.ToCharArray());
+        string alias = pfxKeyStore.Aliases.Cast<string>().FirstOrDefault(pfxKeyStore.IsKeyEntry);
+        if (alias == null)
+          throw new ArgumentException("Private key not found in the PFX certificate.");
+
+        ICipherParameters privateKey = pfxKeyStore.GetKey(alias).Key;
+        return new PrivateKeySignature(privateKey, DigestAlgorithms.SHA256);
+      }
+
       if (CloudSignerName == "miPieczec")
         return new miPieczecSignature(EuroCertAddress, signData.EuroCertApiKey, logger);
       else
         return new EuroCertSignature(EuroCertAddress, signData.EuroCertApiKey, signData.EuroCertTaskId, logger);
     }
 
-    private void SignUsingPrivateKey(PdfSignatureAppearance signatureAppearance)
+    private Org.BouncyCastle.X509.X509Certificate[] GetChain()
     {
-      using var cert = new FileStream(DebugMode_PKPath, FileMode.Open, FileAccess.Read);
-      var pfxKeyStore = new Pkcs12StoreBuilder().Build();
-      pfxKeyStore.Load(cert, DebugMode_PKPass.ToCharArray());
-      string alias = pfxKeyStore.Aliases.Cast<string>().FirstOrDefault(entryAlias => pfxKeyStore.IsKeyEntry(entryAlias));
-      if (alias != null)
-      {
-        ICipherParameters privateKey = pfxKeyStore.GetKey(alias).Key;
-        IExternalSignature pks = new PrivateKeySignature(privateKey, DigestAlgorithms.SHA256);
-        MakeSignature.SignDetached(signatureAppearance, pks, new X509Certificate[] { pfxKeyStore.GetCertificate(alias).Certificate }, null, null, null, 0, CryptoStandard.CADES);
-      }
-      else
-      {
-        Console.WriteLine("Private key not found in the PFX certificate.");
-      }
+      X509Certificate2 cert = DebugMode_PKSigner
+        ? new X509Certificate2(DebugMode_PKPath, DebugMode_PKPass)
+        : new X509Certificate2(CertificateFilePath);
+      
+      return [ new Org.BouncyCastle.X509.X509Certificate(cert.RawData) ];
     }
 
-    private X509Certificate[] Chain
+    private void PrepareAppearance(PdfSignatureAppearance appearance, SignData signData, IFormFile? signImage, PdfReader pdfReader)
     {
-      get
+      if (signData.Appearance is null)
       {
-        using var certificate = File.Open(CertificateFilePath, FileMode.Open);
-        return new X509Certificate[]
-          {
-            new X509CertificateParser().ReadCertificate(certificate)
-          };
+        throw new ArgumentException("SignData.Appearance is required.");
       }
+
+      if (signImage is null)
+      {
+        throw new ArgumentException("SignImage is required.");
+      }
+
+      using var ms = new MemoryStream();
+      signImage.CopyTo(ms);
+      ms.Position = 0;
+      appearance.SignatureGraphic = iTextSharp.text.Image.GetInstance(ms);
+      appearance.SignatureRenderingMode = PdfSignatureAppearance.RenderingMode.GRAPHIC;
+      appearance.Layer2Text = "";
+      appearance.Reason = signData.Appearance.Reason;
+      appearance.Location = signData.Appearance.Location;
+
+      var rect = new RectangleF(
+        signData.Appearance.X,
+        signData.Appearance.Y,
+        signData.Appearance.Width,
+        signData.Appearance.Height
+        );
+
+      //var pageRotation = pdfReader.GetPageRotation(signData.Appearance.PageNumber);
+      //var pageSize = pdfReader.GetPageSize(signData.Appearance.PageNumber);
+      //if (pageRotation == 270)
+      //{
+      //  rect = new RectangleF(
+      //    rect.Y,
+      //    pageSize.Height - rect.X - rect.Width,
+      //    rect.Height,
+      //    rect.Width
+      //    );
+      //}
+      //else if (pageRotation == 90)
+      //{
+      //  rect = new RectangleF(
+      //    pageSize.Width - rect.Y - rect.Height,
+      //    rect.X,
+      //    rect.Height,
+      //    rect.Width
+      //    );
+      //}
+      
+      appearance.SetVisibleSignature(
+        RectangleFToRectangle(rect),
+        signData.Appearance.PageNumber,
+        signData.SignatureFieldName
+        );
+    }
+
+    private iTextSharp.text.Rectangle RectangleFToRectangle(RectangleF rect)
+    {
+      return new iTextSharp.text.Rectangle(rect.X, rect.Y, rect.X + rect.Width, rect.Y + rect.Height);
     }
 
     private string CertificateFilePath
@@ -126,32 +183,6 @@ namespace EuroCertClient.Application.EuroCertSigner.Sign
     private string DebugMode_PKPass
     {
       get => Configuration["DebugMode:PKPass"]?.ToString() ?? "";
-    }
-
-    private void PrepareAppearance(PdfSignatureAppearance appearance, SignData signData, IFormFile? signImage)
-    {
-      if (signData.Appearance is null)
-      {
-        return;
-      }
-
-      if (signImage is null)
-      {
-        var stamp = new StampGenerator();
-        appearance.SetVisibleSignature(stamp.BuildBBOX(signData.Appearance), signData.Appearance.PageNumber, signData.SignatureFieldName);
-        appearance.Image = Image.GetInstance(stamp.Stamp(LogoFilePath));
-      }
-      else
-      {
-        Rectangle pageRect = new(
-          signData.Appearance.X,
-          signData.Appearance.Y,
-          signData.Appearance.X + signData.Appearance.Width,
-          signData.Appearance.Y + signData.Appearance.Height);
-        appearance.SetVisibleSignature(pageRect, signData.Appearance.PageNumber, signData.SignatureFieldName);
-        appearance.Image = Image.GetInstance(signImage.OpenReadStream());
-      }
-      appearance.Layer2Text = "";
     }
   }
 }

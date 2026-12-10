@@ -1,6 +1,6 @@
-﻿using iTextSharp.text.pdf.security;
-using Newtonsoft.Json;
+﻿using Newtonsoft.Json;
 using System.Text;
+using iTextSharp.text.pdf.security;
 
 namespace EuroCertClient.Application.EuroCertSigner.Sign
 {

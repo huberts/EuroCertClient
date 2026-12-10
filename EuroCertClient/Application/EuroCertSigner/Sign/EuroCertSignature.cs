@@ -1,6 +1,6 @@
-﻿using iTextSharp.text.pdf.security;
-using Newtonsoft.Json;
+﻿using Newtonsoft.Json;
 using System.Text;
+using iTextSharp.text.pdf.security;
 
 namespace EuroCertClient.Application.EuroCertSigner.Sign
 {
@@ -40,7 +40,8 @@ namespace EuroCertClient.Application.EuroCertSigner.Sign
       string address = $"{_address}/{_taskId}";
       try
       {
-        var response = new HttpClient().PostAsync(address, content).Result;
+        using var client = new HttpClient();
+        var response = client.PostAsync(address, content).Result;
         if (response.IsSuccessStatusCode)
         {
           result = JsonConvert.DeserializeObject<EuroCertResponse>(response.Content.ReadAsStringAsync().Result)!;
