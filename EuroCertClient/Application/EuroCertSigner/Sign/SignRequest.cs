@@ -6,7 +6,8 @@ namespace EuroCertClient.Application.EuroCertSigner.Sign
   {
     public string SignData { get; set; } = string.Empty;
     public IFormFile? SourceFile { get; set; } = null;
-    public IFormFile? SignImage { get; set; } = null;
+    // Signature appearance as a single-page PDF (vector), e.g. the stamp or a clause with the stamp.
+    public IFormFile? SignAppearancePdf { get; set; } = null;
   }
 
   public class SignData

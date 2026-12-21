@@ -12,7 +12,12 @@ Configuration is available through the *application.json* file.
 *TaskId* and *ApiKey* should be provided in the request message.
 
 # Usage
-There is only one route action *[POST]http://localhost:5097/EuroCertSigner* and it accepts Form input:
+There is only one route action *[POST]http://localhost:5097/EuroCertSigner* and it accepts Form input with three fields:
+- *SourceFile* - the PDF file to sign,
+- *SignAppearancePdf* - the signature appearance as a single-page PDF (vector), scaled to the signature rectangle,
+- *SignData* - JSON as below; the *Appearance* rectangle is given in the page coordinates as displayed (after page rotation).
+
+*SignData*:
 ```json
 {
 "EuroCertApiKey":"****",

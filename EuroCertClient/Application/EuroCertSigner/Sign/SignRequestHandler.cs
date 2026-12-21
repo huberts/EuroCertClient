@@ -31,7 +31,6 @@ namespace EuroCertClient.Application.EuroCertSigner.Sign
         throw new ArgumentException("ServiceApiKey invalid.");
 
       _logger.LogInformation("Request authorized.");
-      _logger.LogInformation($"SignImage: {request.SignImage?.Name ?? "No image."}");
 
       using var srcFileStream = request.SourceFile?.OpenReadStream();
       using var destFileStream = new FileStream(Path.GetTempFileName(), FileMode.Create);
@@ -43,7 +42,11 @@ namespace EuroCertClient.Application.EuroCertSigner.Sign
         );
       _logger.LogInformation($"PdfSigner created. PDF Version {pdfReader.PdfVersion}");
 
-      PrepareAppearance(stamper.SignatureAppearance, signData, request.SignImage, pdfReader);
+      if (request.SignAppearancePdf is null)
+        throw new ArgumentException("SignAppearancePdf is required.");
+      // reader of the appearance PDF must stay open until the signature is written
+      using var appearanceReader = new PdfReader(request.SignAppearancePdf.OpenReadStream());
+      PrepareAppearance(stamper, signData, appearanceReader);
       _logger.LogInformation("Create signature stamper.");
 
       IExternalSignature externalSignature = GetExternalSignature(signData, _logger);
@@ -91,23 +94,14 @@ namespace EuroCertClient.Application.EuroCertSigner.Sign
       return [ new Org.BouncyCastle.X509.X509Certificate(cert.RawData) ];
     }
 
-    private void PrepareAppearance(PdfSignatureAppearance appearance, SignData signData, IFormFile? signImage, PdfReader pdfReader)
+    private void PrepareAppearance(PdfStamper stamper, SignData signData, PdfReader appearanceReader)
     {
+      var appearance = stamper.SignatureAppearance;
       if (signData.Appearance is null)
       {
         throw new ArgumentException("SignData.Appearance is required.");
       }
 
-      if (signImage is null)
-      {
-        throw new ArgumentException("SignImage is required.");
-      }
-
-      using var ms = new MemoryStream();
-      signImage.CopyTo(ms);
-      ms.Position = 0;
-      appearance.SignatureGraphic = iTextSharp.text.Image.GetInstance(ms);
-      appearance.SignatureRenderingMode = PdfSignatureAppearance.RenderingMode.GRAPHIC;
       appearance.Layer2Text = "";
       appearance.Reason = signData.Appearance.Reason;
       appearance.Location = signData.Appearance.Location;
@@ -145,6 +139,21 @@ namespace EuroCertClient.Application.EuroCertSigner.Sign
         signData.Appearance.PageNumber,
         signData.SignatureFieldName
         );
+
+      DrawAppearancePdf(stamper, appearanceReader);
+    }
+
+    // Draws the first page of the appearance PDF (vector) into layer n2 of the signature appearance,
+    // scaled to the signature rectangle. iText uses an existing n2 layer instead of generating its own text.
+    private static void DrawAppearancePdf(PdfStamper stamper, PdfReader appearanceReader)
+    {
+      var appearance = stamper.SignatureAppearance;
+      PdfImportedPage page = stamper.Writer.GetImportedPage(appearanceReader, 1);
+      PdfTemplate n2 = appearance.GetLayer(2);
+      iTextSharp.text.Rectangle box = n2.BoundingBox;
+      float sx = box.Width / page.Width;
+      float sy = box.Height / page.Height;
+      n2.AddTemplate(page, sx, 0, 0, sy, box.Left, box.Bottom);
     }
 
     private iTextSharp.text.Rectangle RectangleFToRectangle(RectangleF rect)

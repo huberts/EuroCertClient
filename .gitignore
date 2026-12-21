@@ -3,3 +3,4 @@
 */obj
 EuroCertClient/appsettings.*.json
 EuroCertClient/EuroCertClient.csproj.user
+EuroCertClient/Properties/PublishProfiles/FolderProfile.pubxml.user
